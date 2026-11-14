@@ -5,6 +5,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import kotlinx.coroutines.CancellationException
 import local.oss.chronicle.application.Injector
 import local.oss.chronicle.data.local.ITrackRepository.Companion.TRACK_NOT_FOUND
 import local.oss.chronicle.data.model.NO_AUDIOBOOK_FOUND_ID
@@ -100,6 +101,9 @@ class PlexSyncScrobbleWorker(
             )
 
             Result.success() // Only returns after API call completes
+        } catch (e: CancellationException) {
+            // Worker was stopped; let WorkManager reschedule instead of logging a bogus error.
+            throw e
         } catch (e: Exception) {
             Timber.e(e, "Failed to report progress")
             Result.retry() // WorkManager will retry with backoff

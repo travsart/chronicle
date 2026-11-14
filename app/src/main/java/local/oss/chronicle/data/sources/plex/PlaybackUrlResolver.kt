@@ -149,6 +149,13 @@ class PlaybackUrlResolver
             track: MediaItemTrack,
             forceRefresh: Boolean = false,
         ): String? {
+            // Emby streams are built directly by MediaItemTrack.getTrackSource(); Plex's
+            // /library/metadata/{id}/decision endpoint does not exist on an Emby server and only
+            // produced HTTP 404s (and three slow retries when offline).
+            if (track.libraryId.startsWith("emby:")) {
+                return null
+            }
+
             // Offline short-circuit: a fully downloaded track needs no server round-trip.
             if (track.cached) {
                 val localUri = track.getTrackSource()
@@ -368,9 +375,9 @@ class PlaybackUrlResolver
             maxConcurrency: Int = 4,
         ): PreResolveResult =
             coroutineScope {
-                val streamingTracks = tracks.filterNot { it.cached }
+                val streamingTracks = tracks.filterNot { it.cached || it.libraryId.startsWith("emby:") }
                 if (streamingTracks.isEmpty()) {
-                    Timber.d("Skipping URL pre-resolution: all ${tracks.size} tracks are cached locally")
+                    Timber.d("Skipping URL pre-resolution: all ${tracks.size} tracks are cached locally or from Emby")
                     return@coroutineScope PreResolveResult(
                         successCount = 0,
                         failedTracks = emptyList(),

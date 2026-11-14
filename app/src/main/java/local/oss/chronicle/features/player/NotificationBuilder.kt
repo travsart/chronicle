@@ -191,7 +191,7 @@ class NotificationBuilder
             if (bookTitleBitmapPair?.first != currentBook.id || bookTitleBitmapPair?.second?.isRecycled != false) {
                 val artUri = currentBook.thumb
                 Timber.i("Loading art uri: $artUri")
-                val largeIcon = plexConfig.getBitmapFromServer(artUri)
+                val largeIcon = plexConfig.getBitmapFromServer(artUri, libraryId = currentBook.libraryId)
                 // ^^^ nullable, but null is expected value for book without artwork ^^^
                 bookTitleBitmapPair = Pair(currentBook.id, largeIcon)
             }

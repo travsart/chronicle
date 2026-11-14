@@ -74,6 +74,12 @@ private fun loadWithGlobalConfig(
     imageSize: Int,
     config: local.oss.chronicle.data.sources.plex.PlexConfig,
 ) {
+    // No global Plex connection (e.g. Emby-only account): the "server" is a placeholder host,
+    // and requesting it just stalls until the connect timeout.
+    if (config.url == local.oss.chronicle.data.sources.plex.PlexConfig.PLACEHOLDER_URL) {
+        draweeView.setImageURI(Uri.EMPTY)
+        return
+    }
     val url =
         config.toServerString("photo/:/transcode?width=$imageSize&height=$imageSize&url=$src")
             .toUri()

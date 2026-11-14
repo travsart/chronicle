@@ -161,33 +161,45 @@ class PlexConfig
         suspend fun getBitmapFromServer(
             thumb: String?,
             requireCached: Boolean = false,
+            libraryId: String? = null,
         ): Bitmap? {
             if (thumb.isNullOrEmpty()) {
                 return null
             }
+            val isEmby = libraryId?.startsWith("emby:") == true
 
             // Retrieve cached album art from Glide if available
             val appContext = Injector.get().applicationContext()
             val imageSize = appContext.resources.getDimension(R.dimen.audiobook_image_width).toInt()
             val uri =
-                if (thumb.startsWith("http")) {
-                    thumb.toUri()
-                } else {
-                    Timber.i("Taking part uri")
-                    toServerString(
-                        "photo/:/transcode?width=$imageSize&height=$imageSize&url=$thumb",
-                    ).toUri()
+                when {
+                    thumb.startsWith("http") -> thumb.toUri()
+                    // Emby thumbs are relative item image paths (Items/<id>/Images/Primary?tag=..),
+                    // not Plex photo-transcode paths, and must be resolved against the library's
+                    // own server. Treating them as Plex paths built http://placeholder.com/... URLs
+                    // that stalled the notification for the full 15s connect timeout.
+                    isEmby -> resolveEmbyThumbUri(thumb, libraryId!!) ?: return null
+                    url == PLACEHOLDER_URL -> {
+                        Timber.d("No Plex server connection; skipping notification thumbnail")
+                        return null
+                    }
+                    else -> {
+                        Timber.i("Taking part uri")
+                        toServerString(
+                            "photo/:/transcode?width=$imageSize&height=$imageSize&url=$thumb",
+                        ).toUri()
+                    }
                 }
 
             val uriString = uri.toString()
 
             // Check if this URL previously returned 404 in this session
             if (failedThumbnailUrls.contains(uriString)) {
-                Timber.d("Skipping thumbnail request for $uriString (cached 404)")
+                Timber.d("Skipping thumbnail request for ${redactApiKey(uriString)} (cached 404)")
                 return null
             }
 
-            Timber.i("Notification thumb uri is: $uri")
+            Timber.i("Notification thumb uri is: ${redactApiKey(uriString)}")
             val imagePipeline = Fresco.getImagePipeline()
             return withContext(Dispatchers.IO) {
                 val request = ImageRequest.fromUri(uri)
@@ -210,6 +222,24 @@ class PlexConfig
             }
         }
 
+        /** Resolves an Emby thumb against its library's server, or null if that isn't possible. */
+        private suspend fun resolveEmbyThumbUri(
+            thumb: String,
+            libraryId: String,
+        ): Uri? =
+            try {
+                makeThumbUriForLibrary(thumb, libraryId).takeUnless { it == Uri.EMPTY }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "Could not resolve Emby thumbnail for library $libraryId")
+                null
+            }
+
+        /** Emby image URLs carry the access token as `api_key`; keep it out of the logs. */
+        private fun redactApiKey(value: String): String =
+            value.replace(Regex("(api_key=)[^&]+"), "$1<redacted>")
+
         /**
          * Checks if a URL returns 404 Not Found using a lightweight HEAD request.
          * This prevents repeatedly requesting thumbnails that don't exist.
@@ -230,12 +260,12 @@ class PlexConfig
                     response.use {
                         val is404 = it.code == 404
                         if (is404) {
-                            Timber.d("Confirmed 404 for thumbnail: $url")
+                            Timber.d("Confirmed 404 for thumbnail: ${redactApiKey(url)}")
                         }
                         is404
                     }
                 } catch (e: Exception) {
-                    Timber.w("Failed to check thumbnail status for $url: ${e.message}")
+                    Timber.w("Failed to check thumbnail status for ${redactApiKey(url)}: ${e.message}")
                     false // Don't cache on network errors, only genuine 404s
                 }
             }

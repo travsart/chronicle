@@ -1,5 +1,6 @@
 package local.oss.chronicle.data.sources.plex
 
+import kotlinx.coroutines.CancellationException
 import local.oss.chronicle.data.local.LibraryRepository
 import local.oss.chronicle.data.model.Audiobook
 import local.oss.chronicle.data.model.MediaItemTrack
@@ -247,17 +248,21 @@ class PlexProgressReporter
                     val token = connection.authToken ?: return
                     val itemId = trackId?.removePrefix("emby:") ?: embyItemId(bookId) ?: return
                     val sessionId = UUID.randomUUID().toString()
+                    embyCall("Sessions/Playing") {
+                        requireNotNull(embyApiFactory).create(serverUrl).reportPlaybackStarted(
+                            accessToken = token,
+                            request =
+                                EmbyPlaybackRequest(
+                                    itemId = itemId,
+                                    positionTicks = 0L,
+                                    playSessionId = sessionId,
+                                    mediaSourceId = itemId,
+                                ),
+                        )
+                    }
+                    // Cache only after Emby accepted it: a session id Emby never saw makes every
+                    // later progress report reference an unknown session.
                     embyPlaySessionCache["$libraryId:$bookId"] = sessionId
-                    requireNotNull(embyApiFactory).create(serverUrl).reportPlaybackStarted(
-                        accessToken = token,
-                        request =
-                            EmbyPlaybackRequest(
-                                itemId = itemId,
-                                positionTicks = 0L,
-                                playSessionId = sessionId,
-                                mediaSourceId = itemId,
-                            ),
-                    )
                     Timber.i("Started Emby playback session for track $itemId in library $libraryId")
                     return
                 }
@@ -359,31 +364,12 @@ class PlexProgressReporter
             val userId = library.accountId.substringAfterLast(':')
             val itemId = track.id.removePrefix("emby:")
             val sessionKey = "${book.libraryId}:${book.id}"
-            val sessionId =
-                embyPlaySessionCache[sessionKey]
-                    ?: UUID.randomUUID().toString().also {
-                        Timber.w(
-                            "No Emby play session for $sessionKey (startMediaSession missing or failed); " +
-                                "creating one and starting it before reporting progress",
-                        )
-                        embyPlaySessionCache[sessionKey] = it
-                        requireNotNull(embyApiFactory) { "Emby API is not configured" }
-                            .create(serverUrl)
-                            .reportPlaybackStarted(
-                                accessToken = token,
-                                request =
-                                    EmbyPlaybackRequest(
-                                        itemId = itemId,
-                                        positionTicks = trackProgress * 10_000L,
-                                        playSessionId = it,
-                                        mediaSourceId = itemId,
-                                    ),
-                            )
-                    }
+            val sessionId = ensureEmbySession(serverUrl, token, sessionKey, itemId, trackProgress)
+            val positionTicks = trackProgress * 10_000L
             val request =
                 EmbyPlaybackRequest(
                     itemId = itemId,
-                    positionTicks = trackProgress * 10_000L,
+                    positionTicks = positionTicks,
                     playSessionId = sessionId,
                     mediaSourceId = itemId,
                     isPaused = playbackState == PLEX_STATE_PAUSED,
@@ -395,41 +381,140 @@ class PlexProgressReporter
                         },
                 )
             val service = requireNotNull(embyApiFactory) { "Emby API is not configured" }.create(serverUrl)
-            service.reportUserPlaybackProgress(
-                userId = userId,
-                itemId = itemId,
-                mediaSourceId = itemId,
-                positionTicks = trackProgress * 10_000L,
-                isPaused = playbackState != PLEX_STATE_PLAYING,
-                playSessionId = sessionId,
-                accessToken = token,
-                progress =
-                    EmbyUserPlaybackProgress(
-                        eventName =
-                            when (playbackState) {
-                                PLEX_STATE_PAUSED -> "Pause"
-                                PLEX_STATE_STOPPED -> "StateChange"
-                                else -> "TimeUpdate"
-                            },
-                    ),
-            )
+
+            // Emby has two overlapping ways to report a position. Attempt each independently so
+            // one endpoint rejecting the request (HTTP 400) cannot stop the other from saving it;
+            // only treat the report as failed (so WorkManager retries) if every attempt failed.
+            val failures = mutableListOf<Exception>()
+            var attempts = 0
+
+            suspend fun attempt(
+                name: String,
+                block: suspend () -> Unit,
+            ) {
+                attempts++
+                try {
+                    embyCall(name, block)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failures += e
+                }
+            }
+
+            attempt("Users/PlayingItems/Progress") {
+                service.reportUserPlaybackProgress(
+                    userId = userId,
+                    itemId = itemId,
+                    mediaSourceId = itemId,
+                    positionTicks = positionTicks,
+                    isPaused = playbackState != PLEX_STATE_PLAYING,
+                    playSessionId = sessionId,
+                    accessToken = token,
+                    progress =
+                        EmbyUserPlaybackProgress(
+                            eventName =
+                                when (playbackState) {
+                                    PLEX_STATE_PAUSED -> "Pause"
+                                    PLEX_STATE_STOPPED -> "StateChange"
+                                    else -> "TimeUpdate"
+                                },
+                        ),
+                )
+            }
             if (playbackState == PLEX_STATE_STOPPED) {
-                service.reportPlaybackStopped(token, request)
-                service.reportUserPlaybackStopped(userId, itemId, token)
-                embyPlaySessionCache.remove(sessionKey)
+                attempt("Sessions/Playing/Stopped") { service.reportPlaybackStopped(token, request) }
+                attempt("Users/PlayingItems/Stopped") { service.reportUserPlaybackStopped(userId, itemId, token) }
             } else {
-                service.reportPlaybackProgress(token, request)
+                attempt("Sessions/Playing/Progress") { service.reportPlaybackProgress(token, request) }
+            }
+            if (failures.size == attempts) {
+                throw failures.first()
+            }
+            failures.forEach { Timber.w("Partial Emby progress failure for track $itemId: ${it.message}") }
+            if (playbackState == PLEX_STATE_STOPPED) {
+                embyPlaySessionCache.remove(sessionKey)
             }
             Timber.i("Reported Emby playback state '$playbackState' for track $itemId")
 
-            if (trackProgress > track.duration - 1000L) {
-                service.markPlayed(userId, itemId, token)
-            }
-            val bookItemId = embyItemId(book.id)
-            if (bookItemId != null && isBookCompleted(bookProgress, tracks.getDuration(), playbackState)) {
-                service.markPlayed(userId, bookItemId, token)
+            // Marking played is best-effort; a failure here must not make the whole report retry.
+            try {
+                // An unknown (0) duration would make this true for every report and mark the track played.
+                if (track.duration > 0 && trackProgress > track.duration - 1000L) {
+                    embyCall("Users/PlayedItems") { service.markPlayed(userId, itemId, token) }
+                }
+                val bookItemId = embyItemId(book.id)
+                if (bookItemId != null && isBookCompleted(bookProgress, tracks.getDuration(), playbackState)) {
+                    embyCall("Users/PlayedItems (book)") { service.markPlayed(userId, bookItemId, token) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w("Could not mark Emby item played: ${e.message}")
             }
         }
+
+        /**
+         * Returns the cached Emby play session for [sessionKey], or starts one. The cache is empty
+         * after process death or when playback resumed without [startMediaSession] (media button,
+         * Android Auto), and Emby rejects progress for sessions it has not been told about.
+         * Starting is best-effort: if it fails the new id is still used for this report but not
+         * cached, so the next report tries to start it again.
+         */
+        private suspend fun ensureEmbySession(
+            serverUrl: String,
+            token: String,
+            sessionKey: String,
+            itemId: String,
+            trackProgress: Long,
+        ): String {
+            embyPlaySessionCache[sessionKey]?.let { return it }
+            val sessionId = UUID.randomUUID().toString()
+            Timber.w("No Emby play session for $sessionKey (startMediaSession missing or failed); starting one")
+            try {
+                embyCall("Sessions/Playing (fallback start)") {
+                    requireNotNull(embyApiFactory) { "Emby API is not configured" }
+                        .create(serverUrl)
+                        .reportPlaybackStarted(
+                            accessToken = token,
+                            request =
+                                EmbyPlaybackRequest(
+                                    itemId = itemId,
+                                    positionTicks = trackProgress * 10_000L,
+                                    playSessionId = sessionId,
+                                    mediaSourceId = itemId,
+                                ),
+                        )
+                }
+                embyPlaySessionCache[sessionKey] = sessionId
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w("Could not start Emby play session for $sessionKey; reporting progress anyway: ${e.message}")
+            }
+            return sessionId
+        }
+
+        /**
+         * Runs an Emby call, and on an HTTP error logs which endpoint failed and Emby's own error
+         * text (a bare "HttpException: HTTP 400" says neither) before rethrowing.
+         */
+        private suspend fun <T> embyCall(
+            name: String,
+            block: suspend () -> T,
+        ): T =
+            try {
+                block()
+            } catch (e: HttpException) {
+                val body =
+                    try {
+                        e.response()?.errorBody()?.string()?.take(300)
+                    } catch (ignored: Exception) {
+                        null
+                    }
+                Timber.w("Emby $name failed: HTTP ${e.code()} ${body.orEmpty()}")
+                throw e
+            }
 
         private fun embyItemId(bookId: String): String? {
             val id = bookId.removePrefix("emby:")

@@ -75,6 +75,21 @@ class OnMediaChangedCallback
             }
         }
 
+        /**
+         * Android 12+ throws ForegroundServiceStartNotAllowedException (an IllegalStateException)
+         * when the service is promoted while the app has no foreground exemption, e.g. a playback
+         * state change that arrives after Android Auto / a media button started the service from
+         * the background. The notification is already posted via [NotificationManagerCompat], so
+         * losing the promotion must not surface as an unhandled coroutine exception.
+         */
+        private fun startForegroundSafely(notification: android.app.Notification) {
+            try {
+                foregroundServiceController.startForeground(NOW_PLAYING_NOTIFICATION, notification)
+            } catch (e: IllegalStateException) {
+                Timber.w(e, "Unable to promote MediaPlayerService to the foreground")
+            }
+        }
+
         private suspend fun updateNotification(state: Int) {
             val notification =
                 if (mediaController.sessionToken != null) {
@@ -90,20 +105,14 @@ class OnMediaChangedCallback
                     becomingNoisyReceiver.register()
                     if (notification != null) {
                         notificationManager.notify(NOW_PLAYING_NOTIFICATION, notification)
-                        foregroundServiceController.startForeground(
-                            NOW_PLAYING_NOTIFICATION,
-                            notification,
-                        )
+                        startForegroundSafely(notification)
                     }
                 }
                 STATE_PAUSED -> {
                     becomingNoisyReceiver.unregister()
                     if (notification != null) {
                         notificationManager.notify(NOW_PLAYING_NOTIFICATION, notification)
-                        foregroundServiceController.startForeground(
-                            NOW_PLAYING_NOTIFICATION,
-                            notification,
-                        )
+                        startForegroundSafely(notification)
                     }
                     // Enables dismiss-on-swipe when paused- swiping triggers the delete
                     // intent on the notification to be called, which kills the service

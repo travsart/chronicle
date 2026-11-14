@@ -551,7 +551,10 @@ class BookRepository
                         duration = tracks.sumOf { it.duration },
                         leafCount = tracks.size.toLong(),
                     )
-                bookDao.update(updatedBook)
+                // bookDao.update is a blocking Room call and syncAudiobook is invoked from
+                // viewModelScope (Main), so hop to IO or Room throws "Cannot access database on
+                // the main thread" and the book's progress never gets refreshed.
+                withContext(Dispatchers.IO) { bookDao.update(updatedBook) }
                 return true
             }
 
