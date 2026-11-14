@@ -299,6 +299,30 @@ class AudiobookDetailsViewModel(
 
     init {
         plexConfig.isConnected.observeForever(networkObserver)
+        if (inputAudiobook.id.startsWith("emby:")) {
+            loadEmbyChapters(inputAudiobook.id)
+        }
+    }
+
+    /**
+     * Emby counterpart of [loadBookDetails]. It can't hang off [plexConfig]'s connection state, which
+     * is never true for an Emby-only account, so without this an Emby book's chapters were never
+     * loaded. Works from the tracks already in the database (the book's track list is fetched during
+     * library sync) so opening a book costs one small request per track rather than a full library
+     * fetch. Books that already have chapters stored are left alone; the sync button refreshes them.
+     */
+    private fun loadEmbyChapters(bookId: String) {
+        viewModelScope.launch {
+            try {
+                val book = bookRepository.getAudiobookAsync(bookId) ?: return@launch
+                if (book.chapters.isNotEmpty()) return@launch
+                val bookTracks = trackRepository.getTracksForAudiobookAsync(bookId)
+                if (bookTracks.isEmpty()) return@launch
+                bookRepository.syncAudiobook(book, bookTracks)
+            } catch (e: Throwable) {
+                Timber.e(e, "Failed to load Emby chapters for $bookId")
+            }
+        }
     }
 
     /**
