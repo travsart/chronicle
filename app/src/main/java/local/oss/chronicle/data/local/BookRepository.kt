@@ -545,16 +545,38 @@ class BookRepository
             forceNetwork: Boolean,
         ): Boolean {
             if (audiobook.id.startsWith("emby:")) {
-                val updatedBook =
-                    audiobook.copy(
-                        progress = tracks.sumOf { it.progress },
-                        duration = tracks.sumOf { it.duration },
-                        leafCount = tracks.size.toLong(),
-                    )
                 // bookDao.update is a blocking Room call and syncAudiobook is invoked from
                 // viewModelScope (Main), so hop to IO or Room throws "Cannot access database on
                 // the main thread" and the book's progress never gets refreshed.
-                withContext(Dispatchers.IO) { bookDao.update(updatedBook) }
+                withContext(Dispatchers.IO) {
+                    // Emby chapters aren't part of the bulk library sync, so fetch them here. If the
+                    // fetch fails, ChapterRepository leaves the stored chapters alone and we keep
+                    // whatever the book already had.
+                    try {
+                        chapterRepository.loadChapterData(audiobook.id, audiobook.isCached, tracks)
+                    } catch (t: Throwable) {
+                        Timber.e(t, "Failed to load Emby chapters for ${audiobook.id}")
+                    }
+                    val trackIds = tracks.map { it.id }.toSet()
+                    val chapters: List<Chapter> =
+                        try {
+                            chapterDao.getChapters()
+                                .filter { trackIds.contains(it.trackId) }
+                                .sorted()
+                                .filterTransitionMarkers()
+                        } catch (t: Throwable) {
+                            Timber.e(t, "Failed to retrieve Emby chapters from database")
+                            emptyList()
+                        }
+                    val updatedBook =
+                        audiobook.copy(
+                            progress = tracks.sumOf { it.progress },
+                            duration = tracks.sumOf { it.duration },
+                            leafCount = tracks.size.toLong(),
+                            chapters = chapters.ifEmpty { audiobook.chapters },
+                        )
+                    bookDao.update(updatedBook)
+                }
                 return true
             }
 

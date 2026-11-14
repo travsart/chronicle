@@ -7,6 +7,8 @@ import local.oss.chronicle.data.model.Chapter
 import local.oss.chronicle.data.model.MediaItemTrack
 import local.oss.chronicle.data.model.asChapter
 import local.oss.chronicle.data.model.filterTransitionMarkers
+import local.oss.chronicle.data.sources.emby.EmbyApiFactory
+import local.oss.chronicle.data.sources.emby.toChapters
 import local.oss.chronicle.data.sources.plex.PlexPrefsRepo
 import local.oss.chronicle.data.sources.plex.ScopedPlexServiceFactory
 import local.oss.chronicle.data.sources.plex.ServerConnectionResolver
@@ -43,12 +45,18 @@ class ChapterRepository
         private val plexPrefsRepo: PlexPrefsRepo,
         private val scopedPlexServiceFactory: ScopedPlexServiceFactory,
         private val serverConnectionResolver: ServerConnectionResolver,
+        private val libraryRepository: LibraryRepository,
+        private val embyApiFactory: EmbyApiFactory,
     ) : IChapterRepository {
         override suspend fun loadChapterData(
             bookId: String,
             isAudiobookCached: Boolean,
             tracks: List<MediaItemTrack>,
         ) = withContext(Dispatchers.IO) {
+            if (tracks.isNotEmpty() && tracks.all { it.id.startsWith("emby:") }) {
+                loadEmbyChapterData(bookId, isAudiobookCached, tracks)
+                return@withContext
+            }
             Timber.i("Loading chapter data for book $bookId with tracks: $tracks")
             val chapters: List<Chapter> =
                 try {
@@ -104,5 +112,61 @@ class ChapterRepository
             // (uid auto-generation means OnConflictStrategy.REPLACE won't detect duplicates)
             chapterDao.deleteByBookId(bookId)
             chapterDao.insertAll(chapters)
+        }
+
+        /**
+         * Emby equivalent of the Plex path above. Emby only returns chapters when asked for them
+         * per item (`Fields=Chapters`), so each track is fetched individually. A track with no
+         * chapters becomes a single chapter, matching the Plex behaviour.
+         *
+         * Unlike the Plex path, a network failure leaves the chapters already in the database
+         * untouched, so opening a book offline doesn't wipe them.
+         */
+        private suspend fun loadEmbyChapterData(
+            bookId: String,
+            isAudiobookCached: Boolean,
+            tracks: List<MediaItemTrack>,
+        ) {
+            Timber.i("Loading Emby chapter data for book $bookId (${tracks.size} tracks)")
+            val chapters: List<Chapter> =
+                try {
+                    tracks
+                        .sortedWith(compareBy({ it.discNumber }, { it.index }))
+                        .flatMap { track ->
+                            val libraryId = track.libraryId
+                            val library =
+                                libraryRepository.getLibraryById(libraryId)
+                                    ?: error("Library $libraryId not found for track ${track.id}")
+                            val connection = serverConnectionResolver.resolve(libraryId)
+                            val serverUrl = connection.serverUrl ?: error("No server URL for library $libraryId")
+                            val authToken = connection.authToken ?: error("No auth token for library $libraryId")
+                            // Emby account ids look like emby:account:{serverId}:{userId}
+                            val userId = library.accountId.substringAfterLast(':')
+
+                            val item =
+                                embyApiFactory.create(serverUrl).getItemWithChapters(
+                                    userId = userId,
+                                    itemId = track.id.removePrefix("emby:"),
+                                    accessToken = authToken,
+                                )
+                            item.toChapters(
+                                track = track,
+                                bookId = bookId,
+                                downloaded = isAudiobookCached,
+                            ).takeIf { it.isNotEmpty() }
+                                ?: listOf(track.asChapter(0L, bookId))
+                        }
+                } catch (t: Throwable) {
+                    Timber.e(t, "Failed to load Emby chapters for book $bookId, keeping existing chapters")
+                    return
+                }
+
+            // Chapters are numbered per track; number them across the whole book so they sort in
+            // playback order. Tracks were already ordered above, so the running index is monotonic.
+            val numbered = chapters.mapIndexed { position, chapter -> chapter.copy(index = position + 1L) }
+
+            Timber.i("Loaded ${numbered.size} Emby chapters for book $bookId")
+            chapterDao.deleteByBookId(bookId)
+            chapterDao.insertAll(numbered)
         }
     }

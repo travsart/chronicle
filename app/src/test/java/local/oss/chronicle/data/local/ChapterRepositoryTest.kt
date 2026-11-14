@@ -2,8 +2,15 @@ package local.oss.chronicle.data.local
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
+import com.google.common.truth.Truth.assertThat
+import local.oss.chronicle.data.model.Chapter
+import local.oss.chronicle.data.model.Library
 import local.oss.chronicle.data.model.MediaItemTrack
 import local.oss.chronicle.data.model.ServerConnection
+import local.oss.chronicle.data.sources.emby.EmbyApiFactory
+import local.oss.chronicle.data.sources.emby.EmbyChapter
+import local.oss.chronicle.data.sources.emby.EmbyItem
+import local.oss.chronicle.data.sources.emby.EmbyService
 import local.oss.chronicle.data.sources.plex.PlexMediaService
 import local.oss.chronicle.data.sources.plex.PlexPrefsRepo
 import local.oss.chronicle.data.sources.plex.ScopedPlexServiceFactory
@@ -19,8 +26,10 @@ import org.mockito.InOrder
 import org.mockito.Mock
 import org.mockito.junit.MockitoJUnitRunner
 import org.mockito.kotlin.any
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.inOrder
+import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
@@ -52,6 +61,12 @@ class ChapterRepositoryTest {
     @Mock
     private lateinit var mockScopedService: PlexMediaService
 
+    @Mock
+    private lateinit var mockLibraryRepository: LibraryRepository
+
+    @Mock
+    private lateinit var mockEmbyApiFactory: EmbyApiFactory
+
     private lateinit var chapterRepository: ChapterRepository
 
     private val testBookId = "plex:12345"
@@ -69,6 +84,8 @@ class ChapterRepositoryTest {
                 plexPrefsRepo = mockPlexPrefs,
                 scopedPlexServiceFactory = mockScopedPlexServiceFactory,
                 serverConnectionResolver = mockServerConnectionResolver,
+                libraryRepository = mockLibraryRepository,
+                embyApiFactory = mockEmbyApiFactory,
             )
     }
 
@@ -294,4 +311,130 @@ class ChapterRepositoryTest {
 
         return PlexMediaContainerWrapper(container)
     }
+
+    // ---- Emby ----
+
+    private val embyLibraryId = "emby:library:books"
+    private val embyServerUrl = "https://emby.example/emby/"
+    private val embyToken = "emby-token"
+    private val embyBookId = "emby:album-1"
+
+    private fun embyLibrary() =
+        Library(
+            id = embyLibraryId,
+            accountId = "emby:account:server-1:user-1",
+            serverId = "server-1",
+            serverName = "Emby",
+            name = "Books",
+            type = "books",
+            lastSyncedAt = null,
+            itemCount = 0,
+            isActive = true,
+            serverUrl = embyServerUrl,
+        )
+
+    private fun embyTrack(
+        itemId: String,
+        index: Int,
+    ) = MediaItemTrack(
+        id = "emby:$itemId",
+        title = "Part $index",
+        parentKey = embyBookId,
+        libraryId = embyLibraryId,
+        index = index,
+        discNumber = 1,
+        duration = 600_000L,
+    )
+
+    private fun embyItem(
+        itemId: String,
+        vararg chapterStartsMs: Long,
+    ) = EmbyItem(
+        id = itemId,
+        name = "Part",
+        chapters =
+            chapterStartsMs.mapIndexed { i, startMs ->
+                EmbyChapter(name = "Chapter ${i + 1}", startPositionTicks = startMs * 10_000L)
+            },
+    )
+
+    private suspend fun stubEmbyConnection(): EmbyService {
+        val service = org.mockito.kotlin.mock<EmbyService>()
+        whenever(mockLibraryRepository.getLibraryById(embyLibraryId)).thenReturn(embyLibrary())
+        whenever(mockServerConnectionResolver.resolve(embyLibraryId))
+            .thenReturn(ServerConnection(embyServerUrl, embyToken))
+        whenever(mockEmbyApiFactory.create(embyServerUrl)).thenReturn(service)
+        return service
+    }
+
+    /**
+     * Regression test: Emby tracks used to be skipped entirely (the Plex-only id parsing returned
+     * no chapters for "emby:" ids), so a single-file m4b showed one chapter instead of its real list.
+     */
+    @Test
+    fun `emby tracks load real chapters and are numbered across the whole book`() =
+        runTest {
+            val service = stubEmbyConnection()
+            whenever(service.getItemWithChapters("user-1", "111", accessToken = embyToken))
+                .thenReturn(embyItem("111", 0L, 100_000L, 300_000L))
+            whenever(service.getItemWithChapters("user-1", "222", accessToken = embyToken))
+                .thenReturn(embyItem("222", 0L, 250_000L))
+
+            chapterRepository.loadChapterData(
+                embyBookId,
+                isAudiobookCached = false,
+                // Deliberately out of order: the repository must order by disc/track index
+                tracks = listOf(embyTrack("222", index = 2), embyTrack("111", index = 1)),
+            )
+
+            val captor = argumentCaptor<List<Chapter>>()
+            verify(mockChapterDao).deleteByBookId(embyBookId)
+            verify(mockChapterDao).insertAll(captor.capture())
+            val saved = captor.firstValue
+            assertThat(saved).hasSize(5)
+            assertThat(saved.map { it.index }).containsExactly(1L, 2L, 3L, 4L, 5L).inOrder()
+            assertThat(saved.map { it.trackId })
+                .containsExactly("emby:111", "emby:111", "emby:111", "emby:222", "emby:222")
+                .inOrder()
+            assertThat(saved.map { it.startTimeOffset })
+                .containsExactly(0L, 100_000L, 300_000L, 0L, 250_000L)
+                .inOrder()
+            assertThat(saved.map { it.id }).containsNoDuplicates()
+        }
+
+    @Test
+    fun `emby track without chapters becomes a single chapter`() =
+        runTest {
+            val service = stubEmbyConnection()
+            whenever(service.getItemWithChapters("user-1", "111", accessToken = embyToken))
+                .thenReturn(EmbyItem(id = "111", name = "Part"))
+
+            chapterRepository.loadChapterData(
+                embyBookId,
+                isAudiobookCached = false,
+                tracks = listOf(embyTrack("111", index = 1)),
+            )
+
+            val captor = argumentCaptor<List<Chapter>>()
+            verify(mockChapterDao).insertAll(captor.capture())
+            assertThat(captor.firstValue).hasSize(1)
+            assertThat(captor.firstValue.single().trackId).isEqualTo("emby:111")
+        }
+
+    @Test
+    fun `emby network failure keeps the chapters already stored`() =
+        runTest {
+            val service = stubEmbyConnection()
+            whenever(service.getItemWithChapters("user-1", "111", accessToken = embyToken))
+                .thenThrow(RuntimeException("offline"))
+
+            chapterRepository.loadChapterData(
+                embyBookId,
+                isAudiobookCached = false,
+                tracks = listOf(embyTrack("111", index = 1)),
+            )
+
+            verify(mockChapterDao, never()).deleteByBookId(any())
+            verify(mockChapterDao, never()).insertAll(any())
+        }
 }

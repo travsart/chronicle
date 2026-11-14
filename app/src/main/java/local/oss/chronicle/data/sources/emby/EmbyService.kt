@@ -47,6 +47,19 @@ interface EmbyService {
         @Header("X-Emby-Token") accessToken: String,
     ): EmbyQueryResult<EmbyItem>
 
+    /**
+     * Fetches a single item with its chapter list. Chapters are only returned when requested via
+     * `Fields=Chapters`, and are not part of the bulk [getAudioItems] query to keep library syncs
+     * small.
+     */
+    @GET("Users/{userId}/Items/{itemId}")
+    suspend fun getItemWithChapters(
+        @Path("userId") userId: String,
+        @Path("itemId") itemId: String,
+        @Query("Fields") fields: String = "Chapters,MediaSources",
+        @Header("X-Emby-Token") accessToken: String,
+    ): EmbyItem
+
     @POST("Sessions/Playing")
     suspend fun reportPlaybackStarted(
         @Header("X-Emby-Token") accessToken: String,
@@ -151,6 +164,24 @@ data class EmbyItem(
     @Json(name = "ParentPrimaryImageTag") val parentPrimaryImageTag: String? = null,
     @Json(name = "ImageTags") val imageTags: Map<String, String> = emptyMap(),
     @Json(name = "UserData") val userData: EmbyUserData? = null,
+    // Only populated when the request asks for Fields=Chapters (see getItemWithChapters)
+    @Json(name = "Chapters") val chapters: List<EmbyChapter>? = null,
+    @Json(name = "MediaSources") val mediaSources: List<EmbyMediaSource>? = null,
+)
+
+/** A chapter marker. Emby reports its position in ticks (10,000 ticks = 1 ms) from item start. */
+@JsonClass(generateAdapter = false)
+data class EmbyChapter(
+    @Json(name = "Name") val name: String? = null,
+    @Json(name = "StartPositionTicks") val startPositionTicks: Long? = null,
+    // "Chapter" for real chapters; Emby also uses this for IntroStart/IntroEnd/CreditsStart markers
+    @Json(name = "MarkerType") val markerType: String? = null,
+)
+
+/** Some Emby versions report chapters on the media source instead of on the item itself. */
+@JsonClass(generateAdapter = false)
+data class EmbyMediaSource(
+    @Json(name = "Chapters") val chapters: List<EmbyChapter>? = null,
 )
 
 @JsonClass(generateAdapter = false)
