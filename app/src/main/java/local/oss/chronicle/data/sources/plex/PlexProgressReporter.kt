@@ -358,11 +358,21 @@ class PlexProgressReporter
             bookProgress: Long,
             playbackState: String,
         ) {
-            val serverUrl = connection.serverUrl ?: return
-            val token = connection.authToken ?: return
-            val library = libraryRepository.getLibraryById(book.libraryId) ?: return
+            val serverUrl =
+                checkNotNull(connection.serverUrl) {
+                    "Emby server URL is missing for library ${book.libraryId}"
+                }
+            val token =
+                checkNotNull(connection.authToken) {
+                    "Emby access token is missing for library ${book.libraryId}"
+                }
+            val library =
+                checkNotNull(libraryRepository.getLibraryById(book.libraryId)) {
+                    "Emby library not found: ${book.libraryId}"
+                }
             val userId = library.accountId.substringAfterLast(':')
             val itemId = track.id.removePrefix("emby:")
+            check(itemId.isNotBlank()) { "Emby track ID is missing for ${track.id}" }
             val sessionKey = "${book.libraryId}:${book.id}"
             val sessionId = ensureEmbySession(serverUrl, token, sessionKey, itemId, trackProgress)
             val positionTicks = trackProgress * 10_000L

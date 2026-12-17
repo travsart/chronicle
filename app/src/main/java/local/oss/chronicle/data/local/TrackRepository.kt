@@ -250,39 +250,49 @@ class TrackRepository
             bookId: String,
             libraryId: String,
         ): List<MediaItemTrack> {
-            return try {
-                val library =
-                    requireNotNull(embyLibraryRepository) {
-                        "Emby library repository is not configured"
-                    }.getLibraryById(libraryId) ?: return emptyList()
-                val connection = serverConnectionResolver.resolve(libraryId)
-                val service = requireNotNull(embyApiFactory) { "Emby API is not configured" }
-                    .create(connection.serverUrl ?: return emptyList())
-                val userId = library.accountId.substringAfterLast(':')
-                val viewId = library.id.substringAfterLast(':')
-                val items = mutableListOf<local.oss.chronicle.data.sources.emby.EmbyItem>()
-                var startIndex = 0
-                var totalRecords: Int
-                do {
-                    val page =
-                        service.getAudioItems(
-                            userId = userId,
-                            parentId = viewId,
-                            startIndex = startIndex,
-                            accessToken = connection.authToken ?: return emptyList(),
-                        )
-                    items.addAll(page.items)
-                    totalRecords = page.totalRecordCount
-                    startIndex += page.items.size
-                } while (page.items.isNotEmpty() && startIndex < totalRecords)
+            val library =
+                requireNotNull(embyLibraryRepository) {
+                    "Emby library repository is not configured"
+                }.getLibraryById(libraryId)
+                    ?: throw IllegalStateException("Emby library not found: $libraryId")
+            val connection = serverConnectionResolver.resolve(libraryId)
+            val serverUrl =
+                requireNotNull(connection.serverUrl) {
+                    "Emby server URL is missing for library $libraryId"
+                }
+            val accessToken =
+                requireNotNull(connection.authToken) {
+                    "Emby access token is missing for library $libraryId"
+                }
+            val service =
+                requireNotNull(embyApiFactory) { "Emby API is not configured" }
+                    .create(serverUrl)
+            val userId = library.accountId.substringAfterLast(':')
+            val viewId = library.id.substringAfterLast(':')
+            val items = mutableListOf<local.oss.chronicle.data.sources.emby.EmbyItem>()
+            var startIndex = 0
+            var totalRecords: Int
+            do {
+                val page =
+                    service.getAudioItems(
+                        userId = userId,
+                        parentId = viewId,
+                        startIndex = startIndex,
+                        accessToken = accessToken,
+                    )
+                items.addAll(page.items)
+                totalRecords = page.totalRecordCount
+                startIndex += page.items.size
+            } while (page.items.isNotEmpty() && startIndex < totalRecords)
 
+            val tracks =
                 items.mapIndexed { index, item ->
                     EmbySyncRepository.toTrack(item, libraryId, index)
                 }.filter { it.parentKey == bookId }
-            } catch (t: Throwable) {
-                Timber.e(t, "Failed to fetch Emby tracks for book $bookId")
-                emptyList()
+            check(tracks.isNotEmpty()) {
+                "Emby returned no audio tracks for book $bookId in library $libraryId"
             }
+            return tracks
         }
 
         override suspend fun syncTracksInBook(

@@ -688,15 +688,24 @@ class AudiobookDetailsViewModel(
                     return@launch
                 }
                 _forceSyncInProgress.value = true
-                val updatedTracks =
-                    trackRepository.syncTracksInBook(audiobook.id, forceUseNetwork = true)
-                val loadSucceeded = bookRepository.syncAudiobook(audiobook, updatedTracks, true)
-                if (loadSucceeded) {
-                    showUserMessage(FormattableString.from(R.string.progress_sync_successful))
-                } else {
+                try {
+                    val updatedTracks =
+                        trackRepository.syncTracksInBook(audiobook.id, forceUseNetwork = true)
+                    check(updatedTracks.isNotEmpty()) { "No network tracks returned for ${audiobook.id}" }
+                    val loadSucceeded = bookRepository.syncAudiobook(audiobook, updatedTracks, true)
+                    if (loadSucceeded) {
+                        showUserMessage(FormattableString.from(R.string.progress_sync_successful))
+                    } else {
+                        showUserMessage(FormattableString.from(R.string.progress_sync_failed))
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.e(e, "Failed to force-sync audiobook ${audiobook.id}")
                     showUserMessage(FormattableString.from(R.string.progress_sync_failed))
+                } finally {
+                    _forceSyncInProgress.value = false
                 }
-                _forceSyncInProgress.value = false
             }
         }
     }

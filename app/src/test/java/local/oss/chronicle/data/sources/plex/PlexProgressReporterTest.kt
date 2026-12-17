@@ -118,6 +118,38 @@ class PlexProgressReporterTest {
         assertThat(numericId).isNull()
     }
 
+    @Test
+    fun `Emby progress report fails when server URL is missing`() =
+        runTest {
+            val book =
+                local.oss.chronicle.data.model.Audiobook(
+                    id = "emby:album:book-id",
+                    libraryId = "emby:library:view-id",
+                    source = 1L,
+                )
+            val track =
+                local.oss.chronicle.data.model.MediaItemTrack(
+                    id = "emby:track-id",
+                    parentKey = book.id,
+                    libraryId = book.libraryId,
+                )
+
+            try {
+                progressReporter.reportProgress(
+                    connection = ServerConnection(serverUrl = null, authToken = "token"),
+                    track = track,
+                    book = book,
+                    tracks = listOf(track),
+                    trackProgress = 1_000L,
+                    bookProgress = 1_000L,
+                    playbackState = PLEX_STATE_PLAYING,
+                )
+                error("Expected missing Emby server URL to fail")
+            } catch (e: IllegalStateException) {
+                assertThat(e).hasMessageThat().contains("Emby server URL is missing")
+            }
+        }
+
     // ========================================
     // Book Completion Detection Tests
     // ========================================
